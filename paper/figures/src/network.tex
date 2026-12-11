@@ -1,0 +1,130 @@
+% =============================================================================
+%  network.tex -- pruned four-channel YOLOv3-Tiny (13 conv layers).
+%  English version of the network figure in the author's thesis (Fig. 1.4).
+%  Build:  pdflatex network.tex   ->  copy network.pdf to ../network.pdf
+% =============================================================================
+\documentclass[border=0pt]{standalone}
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage{tgheros}
+\renewcommand{\familydefault}{\sfdefault}
+\usepackage{textcomp}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,calc,positioning,shapes.geometric}
+
+\definecolor{cConv}{RGB}{250,112,112}   % conv, batch norm, leaky ReLU
+\definecolor{cPool}{RGB}{246,243,226}   % max pool
+\definecolor{cUp}  {RGB}{224,224,252}   % upsample
+\definecolor{cCat} {RGB}{236,236,236}   % concat
+\definecolor{cIO}  {RGB}{200,245,210}   % input, YOLO outputs
+\definecolor{cLine}{RGB}{ 60, 70, 80}
+
+\newcommand{\chuPhu}{\fontsize{8.5}{10}\selectfont\mdseries}
+\tikzset{
+  khoi/.style = {draw=black!85, line width=0.7pt, rounded corners=2pt, align=center,
+                 minimum width=2.9cm, minimum height=0.5cm, inner xsep=1pt, inner ysep=2pt,
+                 font=\fontsize{9.5}{11}\selectfont\bfseries},
+  conv/.style = {khoi, fill=cConv, minimum height=0.48cm, inner ysep=1pt},
+  pool/.style = {khoi, fill=cPool, minimum height=0.9cm},
+  up/.style   = {khoi, fill=cUp, minimum height=0.58cm},
+  cat/.style  = {khoi, fill=cCat},
+  ra/.style   = {khoi, fill=cIO, minimum height=0.92cm},
+  vao/.style  = {khoi, fill=cIO, trapezium, trapezium left angle=70,
+                 trapezium right angle=110, minimum height=0.56cm, minimum width=3.25cm,
+                 trapezium stretches body, inner xsep=0pt},
+  arr/.style  = {-{Stealth[length=2.2mm,width=1.8mm]}, line width=0.7pt, cLine},
+  dim/.style  = {text=black, font=\fontsize{8.5}{10}\selectfont\bfseries, inner sep=2pt},
+}
+
+% tensor size: height x width x channels
+\newcommand{\kt}[3]{#1\texttimes{}#2\texttimes{}#3}
+% conv -> batch norm -> leaky ReLU, three stacked boxes
+%   #1 name (creates #1a, #1b, #1c), #2 position, #3 label of the first box
+\newcommand{\khoiconv}[3]{%
+  \node[conv, #2] (#1a) {#3};
+  \node[conv, below=0pt of #1a] (#1b) {batch norm};
+  \node[conv, below=0pt of #1b] (#1c) {leaky ReLU 0.125};}
+\newcommand{\gop}[1]{max pool 2\texttimes{}2,\\stride #1}
+
+\begin{document}
+\begin{tikzpicture}[x=1cm, y=1cm, node distance=0.6cm]
+\def\xB{4.15} \def\xC{8.30} \def\xD{12.45}
+
+% ------------------------------------------------------------ column 1 -----
+\node[vao, anchor=north] (IN) at (0,0) {SAR image + mask};
+\khoiconv{L1}{below=of IN}{L1 \textperiodcentered{} conv 3\texttimes{}3}
+\node[pool, below=of L1c] (P1) {\gop{2}};
+\khoiconv{L2}{below=of P1}{L2 \textperiodcentered{} conv 3\texttimes{}3}
+\node[pool, below=of L2c] (P2) {\gop{2}};
+\khoiconv{L3}{below=of P2}{L3 \textperiodcentered{} conv 3\texttimes{}3}
+\node[pool, below=of L3c] (P3) {\gop{2}};
+
+\draw[arr] (IN)  -- node[dim, right] {\kt{416}{416}{4}}   (L1a);
+\draw[arr] (L1c) -- node[dim, right] {\kt{416}{416}{16}}  (P1);
+\draw[arr] (P1)  -- node[dim, right] {\kt{208}{208}{16}}  (L2a);
+\draw[arr] (L2c) -- node[dim, right] {\kt{208}{208}{32}}  (P2);
+\draw[arr] (P2)  -- node[dim, right] {\kt{104}{104}{32}}  (L3a);
+\draw[arr] (L3c) -- node[dim, right] {\kt{104}{104}{64}}  (P3);
+
+% ------------------------------------------------------------ column 2 -----
+\khoiconv{L4}{anchor=north, at={(\xB,-0.75)}}{L4 \textperiodcentered{} conv 3\texttimes{}3}
+\node[pool, below=of L4c] (P4) {\gop{2}};
+\khoiconv{L5}{below=of P4}{L5 \textperiodcentered{} conv 3\texttimes{}3}
+\node[pool, below=of L5c] (P5) {\gop{2}};
+\khoiconv{L6}{below=of P5}{L6 \textperiodcentered{} conv 3\texttimes{}3}
+\node[pool, below=of L6c] (P6) {\gop{1}\\[1pt]{\chuPhu zero-padding}\\[-1pt]{\chuPhu right column, bottom row}};
+
+\draw[arr] (L4c) -- node[dim, right] {\kt{52}{52}{128}}   (P4);
+\draw[arr] (P4)  -- node[dim, right] {\kt{26}{26}{128}}   (L5a);
+\draw[arr] (L5c) -- node[dim, right] {\kt{26}{26}{192}}   (P5);
+\draw[arr] (P5)  -- node[dim, right] {\kt{13}{13}{192}}   (L6a);
+\draw[arr] (L6c) -- node[dim, right] {\kt{13}{13}{256}}   (P6);
+
+% ------------------------------------------------------------ column 3 -----
+\khoiconv{L7}{anchor=north, at={(\xC,-0.75)}}{L7 \textperiodcentered{} conv 3\texttimes{}3}
+\khoiconv{L8}{below=of L7c}{L8 \textperiodcentered{} conv 1\texttimes{}1}
+\khoiconv{L9}{below=0.95cm of L8c}{L9 \textperiodcentered{} conv 3\texttimes{}3}
+\node[conv, below=of L9c] (L10) {L10 \textperiodcentered{} conv 1\texttimes{}1};
+\node[ra, below=of L10] (Y13) {YOLO output\\13\texttimes{}13};
+
+\draw[arr] (L7c) -- node[dim, right] {\kt{13}{13}{512}}   (L8a);
+\draw[arr] (L8c) -- (L9a);
+\node[dim, anchor=west] at ($(L8c.south)+(0,-0.6)$) {\kt{13}{13}{192}};
+\draw[arr] (L9c) -- node[dim, right] {\kt{13}{13}{256}}   (L10);
+\draw[arr] (L10) -- node[dim, right] {\kt{13}{13}{32}}    (Y13);
+
+% ------------------------------------------------- column 4: 26x26 branch --
+\khoiconv{L11}{anchor=north, at={(\xD,-0.75)}}{L11 \textperiodcentered{} conv 1\texttimes{}1}
+\node[up, below=0.95cm of L11c] (UP) {upsample \texttimes{}2};
+\node[cat, below=0.95cm of UP] (CAT)
+     {concat\\[-1pt]{\chuPhu upsample (128)}\\[-1pt]{\chuPhu + L5 (192)}};
+\khoiconv{L12}{below=0.95cm of CAT}{L12 \textperiodcentered{} conv 3\texttimes{}3}
+\node[conv, below=0.95cm of L12c] (L13) {L13 \textperiodcentered{} conv 1\texttimes{}1};
+\node[ra, below=0.95cm of L13] (Y26) {YOLO output\\26\texttimes{}26};
+
+\draw[arr] (L11c) -- node[dim, right] {\kt{13}{13}{128}}  (UP);
+\draw[arr] (UP) -- node[dim, right] {\kt{26}{26}{128}}    (CAT);
+\draw[arr] (CAT) -- node[dim, right] {\kt{26}{26}{320}}   (L12a);
+\draw[arr] (L12c) -- node[dim, right] {\kt{26}{26}{192}}  (L13);
+\draw[arr] (L13) -- node[dim, right] {\kt{26}{26}{32}}    (Y26);
+
+% ---------------------------------------------- links column 1 -> 2 -> 3 --
+\draw[arr, rounded corners=3pt] (P3.south) -- ++(0,-0.3) -| (2.2,-0.28) -| (L4a.north);
+\node[dim, anchor=south] at (3.15,-0.28) {\kt{52}{52}{64}};
+\draw[arr, rounded corners=3pt] (P6.south) -- ++(0,-0.3) -| (6.43,-0.28) -| (L7a.north);
+\node[dim, anchor=south] at (7.3,-0.28) {\kt{13}{13}{256}};
+
+% L8 output -> L11
+\coordinate (B13) at ($(L8c.south)+(0,-0.28)$);
+\fill[cLine] (B13) circle (1.7pt);
+\draw[arr, rounded corners=3pt] (B13) -| (10.58,-0.28) -| (L11a.north);
+\node[dim, anchor=south] at (11.4,-0.28) {\kt{13}{13}{192}};
+
+% L5 output (before max pool) -> concat, below columns 2 and 3
+\coordinate (B26) at ($(L5c.south)+(0,-0.22)$);
+\fill[cLine] (B26) circle (1.7pt);
+\coordinate (D26) at ($(P6.south)+(0,-0.62)$);
+\draw[arr, rounded corners=3pt] (B26) -- (2.44,0 |- B26) -- (2.44,0 |- D26) -- (10.58,0 |- D26) |- (CAT.west);
+\node[dim, anchor=south] at (\xC,0 |- D26) {\kt{26}{26}{192}};
+\end{tikzpicture}
+\end{document}

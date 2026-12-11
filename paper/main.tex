@@ -1,0 +1,914 @@
+%==============================================================================
+%  Graduation project report (not a peer-reviewed paper), IEEEtran conference,
+%  A4.  Every number is listed with its source in notes/facts.md.
+%  Build:  latexmk -pdf main.tex   (or: make)
+%==============================================================================
+\documentclass[conference,a4paper]{IEEEtran}
+\IEEEoverridecommandlockouts
+\usepackage[utf8]{inputenc}
+\usepackage[T5,T1]{fontenc}   % T1 for English; T5 only through \vn{...}
+\usepackage{lmodern}
+\usepackage{textcomp}
+\usepackage{cite}
+\usepackage{amsmath,amssymb,amsfonts}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{multirow}
+\usepackage{array}
+\usepackage{xcolor}
+\usepackage{siunitx}
+\sisetup{group-separator={,}, group-minimum-digits=4}
+\usepackage{algorithm}
+\usepackage[noend]{algpseudocode}
+\usepackage{pgfplots}
+\pgfplotsset{compat=1.16}
+\usepackage[hidelinks,unicode=true]{hyperref}
+\hypersetup{pdftitle={An RTL AI Accelerator for YOLOv3-Tiny Ship Detection in SAR Images
+  on a Zynq-7020}, pdfauthor={Duy Pham Van}, pdfsubject={Graduation project report}}
+\graphicspath{{figures/}}
+
+% Vietnamese names with diacritics: \vn{Phạm Văn Duy}
+\newcommand{\vn}[1]{{\fontencoding{T5}\selectfont #1}}
+\newcommand{\todo}[1]{\textcolor{red}{[TODO: #1]}}
+% black dot with a number: runtime stages of Fig. 1
+\newcommand{\st}[1]{\tikz[baseline=-0.65ex]\node[circle, fill=black, text=white,
+  inner sep=0.2pt, minimum size=2.9mm, font=\tiny\bfseries]{#1};}
+\definecolor{cMot}{HTML}{2A78D6}
+\definecolor{cMuc}{HTML}{52514E}
+\algrenewcommand\algorithmiccomment[1]{\hfill{\footnotesize\itshape #1}}
+
+\begin{document}
+
+\title{An RTL AI Accelerator for YOLOv3-Tiny Ship Detection in SAR Images on a
+Zynq-7020\\[4pt]
+{\large Graduation Project Report}%
+\thanks{This document reports the author's B.Eng.\ graduation project in Computer
+Engineering at VNU University of Engineering and Technology (2026), supervised by
+Dr.~\vn{Nguyễn Kiêm Hùng}. It is a project report, not a peer-reviewed paper. The RTL,
+firmware and thesis behind it belong to AICSLab and are not released with this report.}}
+
+\author{\IEEEauthorblockN{Duy Pham Van}
+\IEEEauthorblockA{\textit{Faculty of Electronics and Telecommunications} \\
+\textit{University of Engineering and Technology}\\
+Hanoi, Vietnam \\
+phamduy1805k67k2@gmail.com}}
+
+\maketitle
+
+\begin{abstract}
+Ship detection in synthetic aperture radar (SAR) images often has to run at the edge, where
+an embedded CPU is too slow for a convolutional neural network (CNN): the Cortex-A9 of a
+ZedBoard needs 14.8~s per image for a pruned INT8 YOLOv3-Tiny. This report presents a
+register-transfer-level (RTL) accelerator for this network on a Zynq-7020 and a stand-alone
+ship detection system built on it. The network takes a SAR image and a land--sea mask; it was
+trained on SSDD, channel-pruned and quantized to INT8. Two IP cores, developed from a base
+design of the author's research group, compute 192 multiply--accumulates per cycle on 96 digital
+signal processing (DSP) slices and keep partial sums on chip, and a bare-metal software sequencer prepares the next
+step on the CPU while the programmable logic runs the current one. At 100~MHz, an image takes
+168.26~ms (18.97~GOP/s), 87.8$\times$ faster than the on-board CPU, with results identical
+bit for bit to the INT8 model (mean average precision, mAP@0.5, of 0.8607 on SSDD).
+Compared with a published
+YOLOv3-Tiny design on the same board and clock, the throughput is 1.82$\times$ higher with
+60 fewer DSP slices, and the measured board power of 3.8~W gives 1.6$\times$ the energy
+efficiency. The complete system boots from an SD card, processes 3.53 images/s with HDMI
+output and, without hardware changes, scans $24{,}000\times16{,}000$-pixel Sentinel-1
+scenes, where domain adaptation raises the mAP@0.5 from 0.2963 to 0.5225.
+\end{abstract}
+
+\begin{IEEEkeywords}
+FPGA, CNN accelerator, YOLOv3-Tiny, SAR ship detection, Zynq-7000, INT8 quantization
+\end{IEEEkeywords}
+
+%==============================================================================
+\section{Introduction}
+\label{sec:intro}
+%==============================================================================
+
+Synthetic aperture radar (SAR) images the sea by day and night and through
+clouds~\cite{moreira}. A metal hull backscatters far more energy than the water around it,
+so ship detection becomes object detection on a single-channel image, now solved with
+convolutional neural networks (CNNs) such as YOLO~\cite{yolov3}. The images often have to be
+processed near the sensor, without a GPU and with little power, which suits a system-on-chip
+(SoC) that combines an embedded CPU with field-programmable gate array (FPGA) fabric, such
+as the Zynq-7000.
+
+On the ZedBoard (Zynq-7020), a channel-pruned INT8 YOLOv3-Tiny running on the Cortex-A9 at
+666.67~MHz needs 14,777~ms per $416\times416$ image, and 99.9\% of that time is spent in the
+13 convolution layers, including their activation, requantization and pooling. This project
+moved these layers to the programmable logic (PL), aiming at the lowest latency within the
+resources of the \texttt{xc7z020} while keeping the results identical bit for bit to an
+integer reference model. The accelerator was designed at register-transfer level (RTL)
+rather than with high-level synthesis (HLS), to keep full control of the hardware.
+
+The accelerator was developed from a base design of the author's research group (AICSLab,
+Department of Electronics and Computer Engineering, VNU University of Engineering and
+Technology): the 2D-convolution microarchitecture of Nguyen Kiem Hung and Tran Quoc
+Long~\cite{hungconv}, which convolves one image with one kernel on one multiplier, and its
+Zynq IP cores by \vn{Dương Hữu Trường}~\cite{dhtdau}, with two MAC units, INT8 data and
+weights written over AXI4-Lite. The contributions of this project are:
+\begin{itemize}
+  \item a four-channel YOLOv3-Tiny for SAR images and land--sea masks, channel-pruned to
+        multiples of 16 channels and quantized to INT8 (Section~\ref{sec:model});
+  \item two RTL IP cores: PConv2D, which computes 64 kernels $\times$ 3 taps per cycle on
+        96 digital signal processing (DSP) slices, and APQ, which accumulates partial sums on chip and pools and
+        requantizes them on a streaming read path (Section~\ref{sec:arch});
+  \item a bare-metal software sequencer that overlaps CPU preparation with PL execution
+        without changing the command order (Section~\ref{sec:fw});
+  \item a stand-alone system with SD-card boot and HDMI output, measured for latency and
+        board power and extended to large Sentinel-1 scenes (Section~\ref{sec:results}).
+\end{itemize}
+
+%==============================================================================
+\section{Background and Related Work}
+\label{sec:related}
+%==============================================================================
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=0.8\textwidth]{overview.pdf}
+\caption{System overview. Offline, a parameter generator turns the quantized network into
+C sources compiled into the firmware. At runtime, the Cortex-A9 runs the software sequencer
+and the PL runs the two accelerator cores. Black dots mark the runtime stages of
+Section~\ref{sec:partition}.}
+\label{fig:overview}
+\end{figure*}
+
+\subsection{YOLOv3-Tiny and SAR Ship Detection}
+
+YOLOv3-Tiny~\cite{yolov3} has 13 convolution layers, six max-pooling layers and two
+detection heads on $13\times13$ and $26\times26$ grids, each cell predicting three anchor
+boxes. A layer with $C_{in}$ input channels and $C_{out}$ kernels of size $K\times K$
+computes the output $O$ from the input $I$ and the weights $w$ as
+\begin{equation}
+  O[c_o][x][y] = \sum_{c_i=0}^{C_{in}-1}\,\sum_{i,j=0}^{K-1}
+  I[c_i][x+i][y+j]\cdot w[c_o][c_i][j][i]
+  \label{eq:conv}
+\end{equation}
+with $C_{out}H_{out}W_{out}C_{in}K^2$ multiply--accumulates (MACs). Batch normalization (BN)
+is folded into the weights and biases, and the leaky ReLU slope is $0.125 = 2^{-3}$, a
+shift. Classical SAR ship detectors mask the land and then apply a constant false alarm rate
+(CFAR) test against the statistics of the sea clutter~\cite{finncfar,crisp}; CNN detectors
+are trained on datasets such as SSDD~\cite{ssdd}, with chips cropped around ships at
+1--15~m resolution, and LS-SSDD-v1.0~\cite{lsssdd}, with 15 large Sentinel-1 scenes at
+10~m.
+
+\subsection{FPGA Accelerators for YOLO}
+
+Yu and Bouganis~\cite{yuarc} proposed a parameterisable HLS architecture for YOLOv3-Tiny
+with 16-bit fixed point on the same ZedBoard at 100~MHz. Cal\`{i} et~al.~\cite{cali} used
+FINN~\cite{finnr} to generate a dataflow accelerator for a pruned single-head YOLOv3-Tiny
+with 4-bit weights, all on chip, on an \texttt{xc7z020}. Ghost-YOLOS~\cite{ghostyolos} runs
+a GhostNet-based YOLOv3 in 16-bit dynamic fixed point on an \texttt{xc7z020}. Adiono
+et~al.~\cite{adiono} run an INT8 YOLOv3-Tiny on a Zynq UltraScale+ device and store one
+instruction per layer in block RAM (BRAM), so the network runs without the CPU.
+OSCAR-RT~\cite{oscarrt} co-designs a SAR ship detector and a dataflow accelerator on a
+Virtex-7. Dataflow designs with all weights on chip fit only small models or large devices.
+Like Yu and Adiono, this work reuses one compute array for all layers and reloads weights
+from DDR, since the 2.93~MB of INT8 weights exceed the 630~KB of BRAM of the
+\texttt{xc7z020}; it differs in packing two INT8 multiplications per DSP slice, keeping
+partial sums on chip, and overlapping the CPU work with the PL execution.
+
+%==============================================================================
+\section{Model Preparation}
+\label{sec:model}
+%==============================================================================
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{network.pdf}
+\caption{The pruned four-channel YOLOv3-Tiny (tensor sizes after pruning: height $\times$
+width $\times$ channels). L10 and L13 have biases but no batch normalization or activation.}
+\label{fig:network}
+\end{figure}
+
+\subsection{Dataset and Training}
+
+The network (Fig.~\ref{fig:network}) was trained on SSDD~\cite{ssdd}: 928 training images
+with 2,041 ships and 232 test images with 546 ships; the median ship is 36~pixels long, and
+42\% of the ships are shorter than 32~pixels. The input is a $416\times416\times4$ tensor:
+the grey SAR image in three channels plus a binary land--sea mask (Fig.~\ref{fig:input}).
+Land masking runs before ship detection in a SAR chain~\cite{crisp}; this project treats it
+as done and feeds the masks of SL-SSDD~\cite{slssdd}, in training and on the board, so the
+SSDD results measure the detector alone. Anchors come from $k$-means, and training used a
+CIoU box loss, AdamW, 150 epochs and flip, rotation and affine augmentation.
+
+\begin{figure}[t]
+\centering
+\includegraphics[height=2.9cm]{ssdd_000229.jpg}\hfill
+\includegraphics[height=2.9cm]{ssdd_000229_mask.png}
+\caption{An SSDD image and its land--sea mask from SL-SSDD (white: sea). The network input
+stacks three copies of the image and the mask.}
+\label{fig:input}
+\end{figure}
+
+\subsection{Channel Pruning}
+
+Pruning removes whole output channels: the kernel that produces a channel and the matching
+input slice of the next layer. The importance of channel $j$ is
+\begin{equation}
+  s_j = \gamma_j \,\lVert \mathbf{W}_j \rVert_1 ,
+  \label{eq:prune}
+\end{equation}
+the $L_1$ norm of its kernel~\cite{pruneL1} scaled by its BN factor $\gamma_j$. The number of
+channels kept in a layer is rounded down to a multiple of 16, a constraint of the
+accelerator; a channel mask was raised gradually during fine-tuning, then fixed, and the
+masked channels were removed. Only the six widest layers were cut (Table~\ref{tab:layers}):
+the MAC count fell from 2,749.5~M to 1,596.3~M ($-41.9\%$), the parameters by 64.6\%, and
+the INT8 weights from 8.27 to 2.93~MB.
+
+\begin{table}[t]
+\centering
+\caption{Layers of the Pruned Network and Their Mapping}
+\label{tab:layers}
+\footnotesize
+\setlength{\tabcolsep}{3.3pt}
+\begin{tabular}{@{}l c r r r r c c@{}}
+\toprule
+Layer & $K$ & Out & $C_{in}$ & $C_{out}$ & MMAC & $P_{in}$ & Mode \\
+\midrule
+L1  & 3 & 416 &   4 & 16                 & 99.7               & 4 & R \\
+L2  & 3 & 208 &  16 & 32                 & 199.4              & 2 & R \\
+L3  & 3 & 104 &  32 & 64                 & 199.4              & 1 & R \\
+L4  & 3 &  52 &  64 & 128                & 199.4              & 1 & R \\
+L5  & 3 &  26 & 128 & 192 (256)          & 149.5 (199.4)      & 1 & R \\
+L6  & 3 &  13 & 192 & 256 (512)          & 74.8 (199.4)       & 1 & K \\
+L7  & 3 &  13 & 256 & 512 (1,024)        & 199.4 (797.4)      & 1 & K \\
+L8  & 1 &  13 & 512 & 192 (256)          & 16.6 (44.3)        & 1 & P \\
+L9  & 3 &  13 & 192 & 256 (512)          & 74.8 (199.4)       & 1 & K \\
+L10 & 1 &  13 & 256 & 32                 & 1.4 (2.8)          & 1 & P \\
+L11 & 1 &  13 & 192 & 128                & 4.2 (5.5)          & 1 & P \\
+L12 & 3 &  26 & 320 & 192 (256)          & 373.8 (598.1)      & 1 & R \\
+L13 & 1 &  26 & 192 & 32                 & 4.2 (5.5)          & 1 & P \\
+\midrule
+\multicolumn{5}{@{}l}{Total} & 1,596.3 (2,749.5) & & \\
+\bottomrule
+\end{tabular}\\[3pt]
+\parbox{\columnwidth}{\footnotesize Out: output width and height. In parentheses: before
+pruning. $P_{in}$ and Mode (R: regular, K: keep input, P: packed $1\times1$) are explained
+in Section~\ref{sec:arch}.}
+\end{table}
+
+\subsection{INT8 Quantization}
+
+Quantization is symmetric without zero point: a tensor with largest magnitude $x_{\max}$ has
+the scale $S = x_{\max}/127$. Weights have one scale per output channel; each activation
+tensor has one scale, taken at the 99.999th percentile of $|x|$ on a calibration run.
+Convolutions accumulate in 32 bits. With $S_i$, $S_w$ and $S_o$ the scales of input, weight
+and output, the requantization factor is an integer and a shift~\cite{jacob}:
+\begin{equation}
+  R = \frac{S_i S_w}{S_o} = M_o \cdot 2^{-31-n}, \qquad 2^{30} \le M_o < 2^{31},
+  \label{eq:requant}
+\end{equation}
+so converting a sum to INT8 takes one integer multiplication and a rounding shift; the
+output layers L10 and L13 keep 16 bits. A parameter generator exports the weights, biases,
+$M_o$ and $n$ as C sources, and an integer reference model on the PC performs exactly the
+same operations, so its output is the bit-exact reference for the hardware.
+Table~\ref{tab:acc} shows that the whole chain lowered the mean average precision at an
+intersection over union (IoU) of 0.5, mAP@0.5, by 0.0376 (4.2\% relative), in exchange for integer-only inference with 2.93~MB of weights.
+
+\begin{table}[t]
+\centering
+\caption{Accuracy on the SSDD Test Set}
+\label{tab:acc}
+\footnotesize
+\setlength{\tabcolsep}{4.5pt}
+\begin{tabular}{@{}l c c c c c@{}}
+\toprule
+Model & mAP@0.5 & Change & Thr. & Precision & Recall \\
+\midrule
+FP32           & 0.8983 & ---         & 0.81 & 88.61\% & 89.74\% \\
+Channel-pruned & 0.8755 & $-0.0228$ & 0.89 & 83.11\% & 90.11\% \\
+INT8           & 0.8607 & $-0.0148$ & 0.90 & 85.23\% & 87.73\% \\
+\bottomrule
+\end{tabular}\\[3pt]
+\parbox{\columnwidth}{\footnotesize Precision and recall at the confidence threshold
+(Thr.). INT8: the two output layers in INT16.}
+\end{table}
+
+%==============================================================================
+\section{Accelerator Architecture}
+\label{sec:arch}
+%==============================================================================
+
+\subsection{Hardware/Software Partition}
+\label{sec:partition}
+
+The CPU of the processing system (PS) runs the outer loops of every layer and the PL runs
+the inner loops (Fig.~\ref{fig:overview}). A layer is cut into tasks that fit the on-chip
+buffers; with $T_o$ output channels, $T_y$ output rows and $T_i$ input channels per task, it
+has
+\begin{equation}
+  N_{\mathrm{task}} =
+  \left\lceil \frac{C_{out}}{T_o} \right\rceil
+  \left\lceil \frac{H_{out}}{T_y} \right\rceil
+  \left\lceil \frac{C_{in}}{T_i} \right\rceil
+  \label{eq:tiles}
+\end{equation}
+tasks. Here $T_o = 64$ (a \emph{group} of output channels), $T_y = B$ (a \emph{strip} of
+rows) and $T_i = P_{in}$. A task is a \emph{session}: the work of the PL between one START
+command and its completion interrupt, covering $M = B W_o$ output pixels, where $W_o$ is the
+output width. The sessions that add into the same output strip form a \emph{pass}
+(Algorithm~\ref{alg:layer}). Within a session the weights stay on chip while the input
+streams through; across sessions the partial sums stay in on-chip banks until all
+$C_{in}K^2$ products are added, so they leave the chip only once~\cite{sze}.
+
+At runtime (Fig.~\ref{fig:overview}), the CPU first copies all weights to DDR in session
+order \st{1}. For each layer, it builds a list of steps \st{2} (Section~\ref{sec:fw}), builds
+the padded input of each session in one of two image buffers \st{3} and starts the PL by
+register writes \st{4}, after which the AXI direct memory access (DMA) controller moves weights and
+images to the cores and returns results to a group buffer. The PL raises an interrupt when a session or a read
+command ends \st{5}, and the CPU copies the results into the feature map of the layer
+\st{6}.
+
+\begin{algorithm}[t]
+\caption{Execution of one convolution layer}
+\label{alg:layer}
+\footnotesize
+\begin{algorithmic}[1]
+\For{each group of 64 output channels}
+  \For{each strip of $B$ output rows} \Comment{one pass}
+    \For{each block of $P_{in}$ input channels} \Comment{one session}
+      \State PS: DMA the weights and the input strip; START
+      \For{row $i < B$, input column $j$}
+        \State PL: column $j$ ($K$ pixels $\times P_{in}$ ch.) $\to$ window
+        \If{$j \ge K-1$} \Comment{window of pixel $(i, j{-}K{+}1)$}
+          \For{tap group $g = 0, 1, 2$}
+            \State PL: 64 kernels $\times$ 3 taps, MAC
+          \EndFor
+          \State PL: groups adder $\to$ 64 accumulators
+        \EndIf
+      \EndFor
+      \State PS: wait for the session interrupt
+    \EndFor
+    \State PS: read out the results of the pass
+  \EndFor
+\EndFor
+\end{algorithmic}
+\end{algorithm}
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=0.84\textwidth]{pconv2d.pdf}
+\caption{The PConv2D convolution core. The MAC array has four groups of 16 kernels; each
+MAC cell serves two kernels with three DSP48E1 slices.}
+\label{fig:pconv}
+\end{figure*}
+
+\subsection{PConv2D Convolution Core}
+\label{sec:pconv}
+
+The convolution core (Fig.~\ref{fig:pconv}) keeps the band--column traversal, ring buffer
+and output handshake of the base IP~\cite{dhtdau} and extends it in three ways: the two MAC
+units became an array of 64 kernels that each compute three taps per cycle; the single input
+channel became up to four input-channel lanes followed by a groups adder; and the weight
+registers written over AXI4-Lite became a double-buffered weight buffer filled by DMA.
+
+\emph{Input path.} The input loader reads 32-bit words from the image buffer in the APQ
+core, where the $P_{in}$ channels of a pixel are interleaved, assembles columns of $K$
+pixels $\times$ $P_{in}$ channels and writes them into the window buffer, which holds a
+$K\times K$ window for up to four lanes. A word is valid once its address is below the write
+pointer of the image buffer, so the core starts while the DMA is still filling the buffer.
+
+\emph{MAC array.} The 64 kernels form four groups of 16, each fed by one lane. A MAC cell
+serves two kernels, $a$ and $b$, that share three input taps, with three DSP48E1 slices.
+Each slice multiplies a tap $x$ by the packed 25-bit operand $w_a 2^{16} + w_b$, and the
+product $P$ is split into
+\begin{equation}
+  w_b x = P_{15:0}, \qquad w_a x = P_{31:16} + P_{15},
+  \label{eq:dsp}
+\end{equation}
+where $P_{15:0}$ is signed and $P_{15}$ returns the unit that a negative lower product
+borrows from the upper half. The 96 slices thus give 192 MACs per cycle, out of at most 440
+for all 220 slices of the device. Each kernel accumulates its three products in a 20-bit
+register. Each cycle, the lane-and-tap selector delivers one group of three taps, so a
+$3\times3$ window takes $\lceil K^2/3 \rceil = 3$ cycles, and a controller state machine
+moves the windows through a three-stage pipeline (tap selection, multiplication,
+accumulation). The core produces one output pixel of all 64 kernels every three cycles.
+
+\emph{Groups adder.} L1 and L2 have only 16 and 32 output channels. With $P_{in} = 4$ or 2,
+the kernel groups work on different input channels of the same output channels, and the
+groups adder sums 4 or 2 group results, so kernels that would otherwise idle add more input
+channels in the same session.
+
+\emph{Weights.} The weight buffer has two banks of $64\times9$~bytes. While the active bank
+serves a session, the DMA fills the shadow bank with the weights of the next session at one
+byte per cycle; the shadow bank is copied into the active bank at the rising edge of START.
+
+\emph{$1\times1$ layers.} The array always computes three taps per cycle. For $1\times1$
+layers, the software packs three input channels as three rows of a pseudo-image and runs the
+core with $K = 3$: one column of each window covers the same pixel of the three channels and
+the other six taps get zero weights, so a session adds three input channels instead of one.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{apq.pdf}
+\caption{The APQ (accumulate, pool, quantize) core. Each of the 64 accumulators owns one
+partial-sum bank; the read path streams finished sums through max pooling and
+requantization to the DMA.}
+\label{fig:apq}
+\end{figure}
+
+\subsection{APQ Core}
+\label{sec:apq}
+
+The APQ core (Fig.~\ref{fig:apq}) sits between the convolution core and DDR. It keeps the
+accumulator state machine, the image buffer and the $(M_o, n)$ requantization of the base
+PU\_Array IP~\cite{dhtdau}, and extends them: two accumulators became 64, each with its own
+bank, plus a region mechanism; requantization and max pooling moved from processing in
+memory to a streaming read path that ends at the stream-to-memory (S2MM) channel of the DMA; and the read path
+gained $2\times$ upsampling and a lookup table (LUT) for concatenation.
+
+\emph{Accumulation.} Partial sum $k$ of each output pixel goes to accumulator $k$, which
+updates bank $k$, a $1024\times32$-bit RAMB36, so each bank holds one output channel. The
+first session of a pass writes partial sum plus bias; later sessions add to the stored value.
+In the last session of a pass in L1--L4, a pair-max block on the write port of each bank keeps
+the even pixel of each horizontal pair and writes only the larger of the two, so a row leaves
+the bank already halved. After $M$ pixels, the core raises the session interrupt. The image buffer is a
+$2048\times32$-bit bank.
+
+\emph{Regions.} In the $13\times13$ layers, one input image feeds several output groups. A
+region is a segment of $M$ words at the same position in every bank; with $R$ regions per
+pass, $R$ groups accumulate side by side and reuse the input image loaded for the first one.
+L7, for example, runs its eight groups as two passes of four 169-word regions.
+
+\emph{Read path.} Each region is read out by one read command. The group reader chains $n_k$
+banks, one channel after another, and can upsample by two (L11). Max pooling uses a
+$256\times32$-bit line buffer in three modes: the vertical half of $2\times2$ with stride 2
+(L1--L4); $2\times2$
+with stride 1 and zero padding (L6); and a dual stream for L5 that emits both the raw values,
+for the $26\times26$ branch, and the pooled values, for L6. The requantizer is an 11-stage
+pipeline: leaky ReLU, multiplication by the $M_o$ of the channel on four DSP slices, rounding
+by 31 and then $n$ bits, clamping to INT8 (INT16 for L10 and L13), an optional 256-entry LUT
+that rescales the output of L11 and the raw output of L5 to the common scale of the
+concatenation, and packing of four
+INT8 or two INT16 values per word. The TLAST signal marks the last word of a group, so each read
+command ends in exactly one S2MM transfer.
+
+\subsection{SoC Integration}
+\label{sec:soc}
+
+Fig.~\ref{fig:soc} shows how the two cores are connected in the Zynq-7020. The CPU writes
+the registers of both cores through the general-purpose port GP0. One AXI DMA reaches DDR through the high-performance port HP0~\cite{ug585}: its memory-to-stream
+(MM2S) channel streams weights and images through an
+AXI4-Stream switch to the weight loader or the image buffer, and its S2MM channel writes the
+read path output to DDR. The cores exchange image words, 64 partial sums (a 2048-bit bus)
+and a handshake over direct wires. The session flag and the S2MM completion flag are
+level-sensitive interrupts. The software flushes and invalidates the CPU caches around DMA
+transfers, and the accelerator runs in a single 100~MHz clock domain.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{soc.pdf}
+\caption{Integration of the accelerator in the Zynq-7020: register access over AXI4-Lite
+through GP0, weights, images and results through the AXI DMA and HP0, and direct wires
+between the two cores. HPOOL marks the pair-max blocks of the APQ core.}
+\label{fig:soc}
+\end{figure}
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=0.76\textwidth]{schedule.pdf}
+\caption{Serial (a) and overlapped (b) schedules of three steps with preparation times
+$a = (5, 6, 4)$, PL times $b = (10, 3, 8)$ and handoff times $c_i = 1$: 39, 30 and a lower
+bound of 29 time units. The overlapped schedule has one bubble because $a_3 > b_2$.}
+\label{fig:schedule}
+\end{figure*}
+
+\subsection{Firmware and Software Sequencer}
+\label{sec:fw}
+
+The firmware runs bare-metal on one Cortex-A9 core, in a hardware layer (constants and
+register maps), a driver layer (one group of functions per IP block) and an application
+layer whose central part is the software sequencer.
+
+\emph{Schedule model.} A step is a pass start (register writes only), a session or a read
+command; the last two end with an interrupt. For step $i$, let $a_i$ be the preparation time
+on the CPU (building and flushing the padded input, loading the weights into the shadow
+bank), $c_i$ the handoff time (register writes while the PL is idle) and $b_i$ the run time
+on the PL. A serial schedule takes
+\begin{equation}
+  T_{\mathrm{ser}} = \sum_{i=1}^{n} \bigl(a_i + c_i + b_i\bigr).
+  \label{eq:tser}
+\end{equation}
+In the overlapped schedule, the CPU prepares step $i+1$ while the PL runs step $i$:
+\begin{equation}
+  T_{\mathrm{ovl}} = a_1 + \sum_{i=1}^{n} \Bigl(c_i + \max\bigl(b_i,\, a_{i+1}\bigr)\Bigr).
+  \label{eq:tovl}
+\end{equation}
+The PL must run every $b_i$ and idles during every $c_i$, so any schedule obeys
+\begin{equation}
+  T \ge a_1 + \sum_{i=1}^{n} \bigl(c_i + b_i\bigr),
+  \label{eq:tmin}
+\end{equation}
+and the overlapped schedule reaches this bound if and only if $a_{i+1} \le b_i$ for every
+$i$; otherwise the PL waits $a_{i+1} - b_i$, a bubble (Fig.~\ref{fig:schedule}). The step
+order is unchanged, so the PL receives the same commands and produces the same results as
+in the serial schedule. The overlap needs two copies of every prepared resource: the two
+weight banks and two image buffers in DDR. Read commands overlap the other way: the CPU
+issues read $r+1$ and completes read $r$ while the DMA brings in the data of $r+1$, using
+the two halves of a group buffer.
+
+\emph{Enumerators and executor.} Each layer runs in two phases. An enumerator walks the
+loops of the layer and writes every step into a step list in PL order, with flags for the
+extra work a step needs (new strip, new input image, bias reload, region address, INT16
+output). Three enumerators match three layer shapes (Table~\ref{tab:layers}): regular
+layers; keep-input layers, where one input image serves several groups through regions; and
+packed $1\times1$ layers. The executor issues step $t$, prepares the next session at once if
+$t$ is a session, completes a pending read if there is one, and only then sleeps until $t$
+ends. The network takes 7,810 steps: 294 pass starts, 7,207 sessions and 309 read commands.
+
+\emph{Buffers and post-processing.} Feature maps alternate between two DDR buffers. L5
+writes its pooled output for L6 and its raw output to the second half of a concatenation
+buffer, and L11 writes its upsampled output to the first half; tensors are stored
+channel-major, so the concatenation for L12 costs nothing. After L13, the CPU decodes the
+two INT16 output tensors: the confidence threshold of 0.80 is converted once to an integer
+on the INT16 scale, so most candidates are rejected by one integer comparison, and the rest
+are decoded and filtered by non-maximum suppression (NMS).
+
+%==============================================================================
+\section{Implementation and Verification}
+\label{sec:impl}
+%==============================================================================
+
+The design was implemented with Vivado and Vitis 2021.2 using the default strategies, on a
+ZedBoard (\texttt{xc7z020clg484-1}) with the Cortex-A9 at 666.67~MHz, 512~MB of DDR3 and a PL
+clock of 100~MHz; the firmware was compiled with \texttt{arm-none-eabi-gcc} 10.2.0 at
+\texttt{-O2}. The routed design met timing at 100.00~MHz with a worst negative slack of
+$+0.194$~ns and a worst hold slack of $+0.017$~ns. Table~\ref{tab:res} lists the resources
+and estimated power per block: 96 of the 100 DSP slices form the MAC array and four belong
+to the requantizer; 64 of the 66 BRAMs of the APQ core are partial-sum banks.
+
+\begin{table}[t]
+\centering
+\caption{Resources and Estimated Power at 100~MHz}
+\label{tab:res}
+\footnotesize
+\setlength{\tabcolsep}{3.4pt}
+\begin{tabular}{@{}l r r r r r@{}}
+\toprule
+Block & LUT & FF & BRAM & DSP & W \\
+\midrule
+PConv2D core           &  9,946 & 14,560 &  0   & 96  & 0.055 \\
+APQ core               & 16,347 & 14,683 & 66   &  4  & 0.265 \\
+DMA, stream switch     &  1,525 &  2,245 &  2   &  0  & 0.006 \\
+AXI interconnect       &  2,928 &  3,778 &  0   &  0  & 0.024 \\
+\midrule
+\textbf{Accelerator}   & \textbf{30,746} & \textbf{35,266} & \textbf{68} &
+                         \textbf{100} & \textbf{0.350} \\
+\quad of the device    & 57.8\% & 33.1\% & 48.6\% & 45.5\% & \\
+With HDMI chain        & 33,644 & 40,422 & 73.5 & 100 & --- \\
+\quad of the device    & 63.2\% & 38.0\% & 52.5\% & 45.5\% & \\
+\bottomrule
+\end{tabular}\\[3pt]
+\parbox{\columnwidth}{\footnotesize FF: flip-flops. Device: 53,200 LUT, 106,400 FF, 140 BRAM36,
+220 DSP.
+W: Vivado power estimate; the whole chip is estimated at 2.061~W, including 1.542~W for the
+PS and 0.168~W static.}
+\end{table}
+
+Each core was simulated at RTL with XSim. End to end, the accelerator, the CPU-only path of
+the firmware on the Cortex-A9 and the same C code on a laptop produce results identical bit
+for bit, matching the integer reference model of Section~\ref{sec:model}; the mAP values of
+Table~\ref{tab:acc}, measured with that model, therefore hold for the hardware.
+
+%==============================================================================
+\section{Experimental Results}
+\label{sec:results}
+%==============================================================================
+
+\begin{table*}[t]
+\centering
+\caption{Comparison With Published FPGA Designs}
+\label{tab:cmp}
+\footnotesize
+\setlength{\tabcolsep}{2.6pt}
+\begin{tabular}{@{}l c c c c c c@{}}
+\toprule
+ & Yu~\cite{yuarc} & Cal\`{i}~\cite{cali} & Ghost-YOLOS~\cite{ghostyolos}
+ & OSCAR-RT~\cite{oscarrt} & Adiono~\cite{adiono} & \textbf{This work} \\
+\midrule
+Network & YOLOv3-Tiny & pruned YOLOv3-Tiny, & YOLOv3, & SqueezeNet, & YOLOv3-Tiny
+        & channel-pruned \\
+        &             & one head & GhostNet backbone & YOLOv2 head & & YOLOv3-Tiny \\
+Input   & $416^2\times3$ & $416^2\times3$ & $416^2\times3$ & $416^2\times1$
+        & $448^2\times3$ & $416^2\times4$ \\
+Precision & 16-bit fixed & 4-bit (8-bit first/last) & 16-bit dyn.\ fixed & W4 / A3
+          & INT8 & INT8 (INT16 heads) \\
+Workload (GOP) & 5.56 & 0.31 & 8.41 & 1.59 & 6.31 & 3.19 \\
+\midrule
+Device & \texttt{xc7z020-1} & \texttt{xc7z020-2} & \texttt{xc7z020} & \texttt{xc7vx690t}
+       & \texttt{xczu3eg} & \texttt{xc7z020-1} \\
+Design entry & HLS & FINN & Verilog, HLS & HLS & --- & RTL (VHDL) \\
+Clock (MHz) & 100 & 200 & 150 & 250 & 250 & 100 \\
+LUT & 25,900 & 41,605 & 36,528 & 132,958 & 27,300 & 30,746 \\
+FF  & 46,700 & 49,049 & 30,252 & 239,103 & 38,500 & 35,266 \\
+BRAM / DSP & 92.5 / 160 & 138 / 204 & 84 / 113 & 311 / 1,986 & 124 / 242 & 68 / 100 \\
+\midrule
+Latency (ms) & 532 & 6.07 & 320 & 4.1 & 121 & 168.26 \\
+Throughput (GOP/s) & 10.45 & 50.6 & 26.28 & 389 & 52.16 & 18.97 \\
+Peak (GOP/s) & 28.8 & --- & 32.4 & --- & 63.0 & 38.4 \\
+MAC utilization & 36.3\% & --- & 81.1\% & --- & 82.8\% & 49.4\% \\
+GOP/s per DSP & 0.065 & 0.248 & 0.233 & 0.196 & 0.216 & 0.190 \\
+\midrule
+Power (W) & 3.36$^{a}$ & 3.358$^{b}$ & 2.982$^{b}$ & 4.4$^{c}$ & 4.26$^{d}$
+          & 2.061$^{b}$ / 3.8$^{a}$ \\
+GOP/s/W & 3.11 & 15.07 & 8.81 & 88.4 & 12.24 & 9.21 / 5.0 \\
+\bottomrule
+\end{tabular}\\[3pt]
+\parbox{0.95\textwidth}{\footnotesize Workload counts the convolution layers only, two
+operations per MAC. $^{a}$Measured on the board. $^{b}$Vivado estimate for the chip.
+$^{c}$Dynamic power: difference between running and idle. $^{d}$Most figures from Vivado;
+the power method is not stated.}
+\end{table*}
+
+\subsection{Latency, Throughput and MAC Utilization}
+\label{sec:latency}
+
+Latency was measured on the board from the moment the L1 input tensor is in DDR until both
+output tensors are in DDR; it includes the CPU work of the sequencer but not pre- and
+post-processing. One image takes 168.26~ms, so the throughput is
+$3.19~\mathrm{GOP} / 168.26~\mathrm{ms} = 18.97$~GOP/s, counting a MAC as two operations
+(GOP: giga-operations).
+The MAC utilization is the ratio of throughput to the peak of the array,
+\begin{equation}
+  \eta = \frac{N_{\mathrm{OP}} / t}{2\,M f},
+  \label{eq:eta}
+\end{equation}
+with workload $N_{\mathrm{OP}}$, latency $t$, $M = 192$ MACs per cycle and $f = 100$~MHz,
+which gives a peak of 38.4~GOP/s and $\eta = 49.4\%$. Over the time the array is busy, the
+utilization is 64.3\%; the rest of the inference time goes to read-out and CPU work. Each
+session has a fixed cost for its start, completion and interrupt, so layers with short
+sessions lose more: busy-time utilization is 81--89\% in the large $3\times3$ layers (L3,
+L4, L5, L12), 56\% in the $13\times13$ layers, 30--65\% in L1 and L2, and 11--24\% in the
+$1\times1$ layers, where L10 and L13 use only half of the array. L1 and L2 thus take about
+one third of the inference time with less than one fifth of the workload.
+
+The three techniques of Section~\ref{sec:arch} were evaluated together on the board with the
+same bitstream. With every layer at $P_{in} = 1$, one input channel per session in the
+$1\times1$ layers and the serial schedule, an image takes 267.07~ms. With input-channel
+parallelism, three-channel packing and the overlapped schedule, it takes 168.26~ms: 37.0\%
+less, a $1.59\times$ speed-up.
+
+Fig.~\ref{fig:cpu} compares the accelerator with three CPU baselines running the same 13
+layers: the Cortex-A9 of the board, one core of a laptop Ryzen~5 5500U (about 4.0~GHz) with
+the same C code at \texttt{-O2}, and that core with PyTorch~2.4 in INT8. The first two give
+results identical bit for bit to the accelerator. The accelerator is 87.8$\times$ faster than
+the on-board CPU and 5.66$\times$ faster than the laptop C code, but 2.90$\times$ slower than
+PyTorch, mainly because the laptop core is clocked 40$\times$ higher; per cycle, the
+accelerator performs 190 operations, 13.8$\times$ as many as PyTorch.
+
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}
+\begin{axis}[
+  scale only axis, width=3.2cm, height=1.75cm,
+  xmode=log, log basis x=10, xmin=30, xmax=80000,
+  xtick={100,1000,10000}, xticklabels={100,{1,000},{10,000}},
+  xminorticks=false,
+  xlabel={Time per image (ms, log scale)},
+  ymin=0.4, ymax=4.6, y dir=reverse, ytick={1,2,3,4},
+  yticklabels={{Cortex-A9, C, this board},
+               {Ryzen 5 5500U, 1 core, C},
+               {\textbf{This work, PS + PL}},
+               {Ryzen 5 5500U, 1 core, PyTorch}},
+  tick label style={font=\scriptsize}, xlabel style={font=\scriptsize},
+  axis x line*=bottom, axis y line*=left, tick align=outside,
+  xmajorgrids, ymajorgrids, major grid style={black!10},
+  clip=false]
+  \addplot[only marks, mark=*, mark size=2.1pt, color=cMuc!75]
+    coordinates {(14777.15,1) (952,2) (58,4)};
+  \addplot[only marks, mark=*, mark size=2.7pt, color=cMot]
+    coordinates {(168.26,3)};
+  \node[anchor=west, font=\scriptsize, xshift=2pt] at (axis cs:14777.15,1) {14,777};
+  \node[anchor=west, font=\scriptsize, xshift=2pt] at (axis cs:952,2) {952};
+  \node[anchor=west, font=\scriptsize\bfseries, xshift=3pt] at (axis cs:168.26,3) {168.26};
+  \node[anchor=west, font=\scriptsize, xshift=2pt] at (axis cs:58,4) {58};
+\end{axis}
+\end{tikzpicture}
+\caption{Inference time per image of the accelerator and three CPU baselines.}
+\label{fig:cpu}
+\end{figure}
+
+\subsection{Comparison With Published Designs}
+\label{sec:cmp}
+
+Table~\ref{tab:cmp} compares the accelerator with five published designs close to it in
+device, network or task. On the same board and clock as Yu and Bouganis~\cite{yuarc}, it
+processes an image 3.16$\times$ faster, partly because the pruned network is 1.74$\times$
+lighter than the original YOLOv3-Tiny they run. The networks differ, so the fair metric is
+throughput, which is 1.82$\times$ higher; at the same clock, the ratio splits into
+\begin{equation}
+  \frac{18.97}{10.45}
+  = \underbrace{\frac{38.4}{28.8}}_{\text{peak}}
+  \times \underbrace{\frac{49.4\%}{36.3\%}}_{\text{utilization}}
+  = 1.33 \times 1.36 = 1.82.
+  \label{eq:yu}
+\end{equation}
+The peak factor comes from INT8 packing: 192 MACs per cycle against 144, with 60 fewer DSP
+slices. The utilization factor comes from the organization of the computation: Yu pads
+$1\times1$ kernels to $3\times3$, so only one ninth of the DSPs do useful work in those
+layers, waits for every IP before configuring the next tile, and sends partial sums to DDR
+when a layer has more input channels than the IP holds. This accelerator packs three
+channels in $1\times1$ layers, prepares the next session while the array computes, and keeps
+partial sums on chip.
+
+Adiono et~al.~\cite{adiono} also use INT8 and reach 2.75$\times$ this throughput: a clock
+2.5$\times$ higher on an UltraScale+ device and a utilization 1.68$\times$ higher, partly
+offset by 126 MACs per cycle against 192 ($0.656\times$). At 100~MHz their design would need
+302~ms per image (20.9~GOP/s), only 1.10$\times$ this accelerator with 2.42$\times$ the DSP
+slices; their higher utilization comes from running the whole network from instructions in
+BRAM without the CPU. Cal\`{i} et~al.~\cite{cali} are 27.7$\times$ faster on the same device
+with a network 10.4$\times$ lighter, a clock 2$\times$ higher and four 4-bit multiplications
+per DSP slice; their FINN hardware serves one network and needed upsampling, concatenation
+and four fifths of the filters removed to fit on chip. OSCAR-RT runs on a device with 16.4$\times$
+as many DSP slices, and Ghost-YOLOS reaches 1.39$\times$ this throughput with a lower peak through an
+81.1\% utilization. Utilization is therefore the main weakness of this design
+(Section~\ref{sec:limits}).
+
+\subsection{Power and Energy}
+\label{sec:power}
+
+Vivado estimates 2.061~W for the chip, of which the accelerator takes only 0.350~W, mostly
+in the BRAMs of the APQ core (Table~\ref{tab:res}). This is the lowest of the designs that
+report Vivado estimates, 31--52\% below Ghost-YOLOS, Cal\`{i} and Adiono, but the efficiency
+of 9.21~GOP/s/W trails Adiono by 25\% and Cal\`{i} by 39\%. Per image, the accelerator uses
+0.347~J against 0.515~J for Adiono, thanks to the 1.98$\times$ lighter network.
+
+Since Yu reports power measured on the board, the board power of the complete system was
+measured too, across the 10~m$\Omega$ shunt resistor in the 12~V input of the ZedBoard, with
+a multimeter and ten readings per state. The board draws $2.1 \pm 0.3$~W with the PL not
+configured, $3.5 \pm 0.3$~W after booting from the SD card while idle with HDMI on, and
+$3.8 \pm 0.3$~W while processing the test set. With 3.8~W, one image costs 0.64~J and the
+efficiency is 5.0~GOP/s/W, about 1.6$\times$ the 3.11~GOP/s/W of Yu, although the
+measurement includes the HDMI chain. Inference fills only 44\% of the 88~s run; assigning the
+whole 0.33~W increase over idle to inference gives 4.2~W and 4.5~GOP/s/W, still 1.4$\times$
+that of Yu.
+
+\subsection{Complete Detection System}
+\label{sec:system}
+
+The complete system adds post-processing, an HDMI display chain and SD-card boot
+(Fig.~\ref{fig:photo}). A video DMA reads the frame from DDR, a small custom block converts
+RGB to YCbCr 4:2:2, and the on-board ADV7511 transmitter outputs 1280$\times$720 at 60~Hz;
+the CPU draws into the hidden one of two frame buffers and then swaps them. The chain adds 2,898 LUTs, 5,156 FFs, 5.5 BRAMs and no
+DSP slices, and timing is still met at 100~MHz. At power-on, the boot loader on the SD card
+initializes DDR and clocks, configures the PL and starts the firmware, which reads images
+and masks from the card and writes results back. A video of the running system is at
+\href{https://www.youtube.com/watch?v=6MuqcDcJdzA}{\nolinkurl{youtube.com/watch?v=6MuqcDcJdzA}}.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=0.8\columnwidth]{system_photo.jpg}
+\caption{The complete system running: ZedBoard (right) and HDMI monitor with the detections
+(left); the laptop only shows the console.}
+\label{fig:photo}
+\end{figure}
+
+Table~\ref{tab:e2e} breaks down the time per image over the 232 test images, from the
+image and mask files in memory to the drawn result frame: 283.57~ms on average
+(3.53~images/s), from 237.52 to 342.33~ms depending on the original image size, which
+affects preprocessing: decoding, letterboxing and quantizing the image and mask. Inference stays at 168.69~ms, of which the PL computes for 77\%.
+
+\begin{table}[t]
+\centering
+\caption{Time per Image of the Complete System (232 Test Images)}
+\label{tab:e2e}
+\footnotesize
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{@{}l l r r@{}}
+\toprule
+Stage & Where & ms & Share \\
+\midrule
+Preprocessing                            & PS      & 105.51 & 37.2\% \\
+Inference, 13 layers                     & PS + PL & 168.69 & 59.5\% \\
+\quad convolution                        & PL      & 129.27 & 45.6\% \\
+\quad control, DMA, copies               & PS      &  39.42 & 13.9\% \\
+Decoding, NMS, drawing                   & PS      &   9.35 &  3.3\% \\
+\midrule
+Total (average)                          &         & 283.57 & 100\% \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Large Sentinel-1 Scenes}
+\label{sec:scenes}
+
+A scene of LS-SSDD-v1.0~\cite{lsssdd} has $24{,}000\times16{,}000$ pixels of mostly empty
+sea, and its ships have a median length of 22 instead of 36~pixels; the test scenes 11--15
+contain 2,378 ships. A software layer on the CPU lets the unchanged accelerator scan such
+scenes. A 256-entry power curve maps the median intensity of the scene to that of the
+training set (24 of 255) while keeping 0 and 255 fixed, and the land--sea mask is detected
+from the image with Otsu thresholds~\cite{otsu} on the local mean and standard deviation.
+The scene is cut into $512\times512$ tiles at a stride of 448 pixels, each resized to
+$416\times416$ for one network run; a tile keeps only boxes centred in its core, tiles whose
+brightest pixel is below a threshold set from the scene statistics are skipped, and NMS
+merges the boxes in scene coordinates. Two post-filters reject sea speckle: a CFAR
+test~\cite{finncfar,crisp} on the brightest pixel of a box against a background ring, and a
+test on the internal standard deviation of the box, both tuned on scene 01, outside the test
+set. Finally, the weights were fine-tuned on 4,995 tiles from scenes 02--10, mixed with the
+SSDD training set, without changing the network.
+
+\begin{table}[t]
+\centering
+\caption{Effect of Each Step on the Five LS-SSDD Test Scenes}
+\label{tab:ls}
+\footnotesize
+\setlength{\tabcolsep}{3.6pt}
+\begin{tabular}{@{}l c c r r@{}}
+\toprule
+Pipeline & mAP@.5 & mAP@.5:.95 & FA & FA rate \\
+\midrule
+SSDD weights, raw scene  & 0.2286 & 0.0581 & 1,109 & 46.3\% \\
++ power curve            & 0.2489 & 0.0618 & 2,097 & 55.7\% \\
++ Otsu land--sea mask    & 0.2963 & 0.0731 &   943 & 36.4\% \\
++ adapted weights        & 0.4487 & 0.1428 & 1,468 & 42.7\% \\
++ CFAR test              & 0.4961 & 0.1609 &   894 & 32.8\% \\
++ standard-deviation test & 0.5225 & 0.1724 &   731 & 28.8\% \\
+\bottomrule
+\end{tabular}\\[3pt]
+\parbox{\columnwidth}{\footnotesize Row 1 uses an all-water mask. FA: boxes at confidence 0.90
+that match no ship; FA rate: their share of all boxes at that threshold.}
+\end{table}
+
+Table~\ref{tab:ls} adds the steps one at a time: the mAP@0.5 rises from 0.2286 to 0.5225 and
+the false-alarm rate falls from 46.3\% to 28.8\%. Weight adaptation contributes most, and the
+two filters remove the false alarms it adds. At confidence 0.90, offshore ships are found
+with 80.5\% recall and 73.2\% precision, inshore ships only with 34.7\% and 34.2\%
+(Fig.~\ref{fig:ls}), because piers and buildings reflect as strongly as ships. A scene takes
+307--570~s on the board, mostly for SD-card reads and preprocessing; the bitstream and
+drivers are those of the SSDD system.
+
+\begin{figure}[t]
+\centering
+\begin{minipage}[b]{0.49\columnwidth}\centering
+  \includegraphics[width=\linewidth]{ls_s14_offshore.jpg}\\[-1pt]
+  {\footnotesize (a) scene 14, offshore}
+\end{minipage}\hfill
+\begin{minipage}[b]{0.49\columnwidth}\centering
+  \includegraphics[width=\linewidth]{ls_s11_inshore.jpg}\\[-1pt]
+  {\footnotesize (b) scene 11, inshore}
+\end{minipage}
+\caption{Two $1{,}600\times1{,}600$-pixel crops of LS-SSDD test scenes at confidence 0.90
+(green: ground truth; red: detections; yellow circles: false alarms; cyan circles: missed
+ships). Crop (a) misses one of 85 ships; crop (b) misses 56 of 80, most of them moored side
+by side along a pier.}
+\label{fig:ls}
+\end{figure}
+
+%==============================================================================
+\section{Limitations and Future Work}
+\label{sec:limits}
+%==============================================================================
+
+The MAC utilization of 49.4\% is well below the 81.1--82.8\% of Ghost-YOLOS and Adiono, and
+lowest in the $1\times1$ layers and L1. In L1, with $P_{in} = 4$, the input loader needs
+three reads per column and stalls the pipeline; pipelining the loader would remove the stall
+and allow up to nine taps per cycle. The 7,810 steps are the same for every image, and by
+(\ref{eq:tmin}) every software schedule pays all their handoff times; preloading the
+commands of the whole network at boot, as Adiono et~al.\ do with their 13 instructions,
+would let the PL fetch the next command without the CPU, which would help most the
+$13\times13$ layers with their short sessions. Only some hardware sizes are parameters, and
+the 13-layer graph and buffers are fixed in the firmware; making every size a parameter
+chosen from the DSP and BRAM budget, and letting the parameter generator emit the layer
+order, would retarget the design to other networks and devices.
+
+At system level, 3.53 images/s is far from real time: 30 images/s would need about
+96~GOP/s for inference alone, 2.5$\times$ the peak of the current array, plus preprocessing
+on the PL and a direct sensor input. The board power was measured with a multimeter
+($\pm0.3$~W), so the share of the accelerator remains the 0.350~W Vivado estimate. On large
+scenes, the inshore recall of 34.7\% calls for training samples of moored ships and coastal
+structures, which changes only the weights.
+
+%==============================================================================
+\section{Conclusion}
+\label{sec:concl}
+%==============================================================================
+
+This report described an RTL accelerator for a pruned four-channel INT8 YOLOv3-Tiny on a
+Zynq-7020 and a stand-alone SAR ship detection system built on it. Two IP cores developed
+from the research group's base design are driven by a bare-metal sequencer that overlaps CPU
+preparation with PL execution. At 100~MHz, an image takes 168.26~ms (18.97~GOP/s),
+87.8$\times$ faster than the on-board CPU, with results identical bit for bit to the INT8
+model (mAP@0.5 of 0.8607 on SSDD). On the same board and clock as an HLS design for
+YOLOv3-Tiny, the throughput is 1.82$\times$ higher with fewer DSP slices and BRAMs, and the
+energy efficiency measured on the board is 1.6$\times$ higher. The complete system processes
+3.53 images/s with HDMI output, and the same hardware scans full Sentinel-1 scenes with an
+mAP@0.5 of 0.5225 after domain adaptation.
+
+\section*{Acknowledgment}
+
+The author thanks Dr.~\vn{Nguyễn Kiêm Hùng} for supervising this project, and
+\vn{Dương Hữu Trường}, whose accelerator~\cite{dhtdau} was the starting point of this work.
+
+\section*{Availability}
+
+The RTL, firmware, training scripts and thesis~\cite{thesis} are the property of AICSLab
+and are not released; the figures are reproduced from the thesis. Demo video:
+\href{https://www.youtube.com/watch?v=6MuqcDcJdzA}{\nolinkurl{youtube.com/watch?v=6MuqcDcJdzA}}.
+
+% balance the columns of the last page
+\IEEEtriggeratref{8}
+\bibliographystyle{IEEEtran}
+\bibliography{refs}
+
+\end{document}
